@@ -1,0 +1,9 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    # the import library the SDK crate declares with #[link(name = "cleo_redux64")]
+    "-L", "sdk",
+]

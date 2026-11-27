@@ -1,0 +1,26 @@
+[package]
+name = "cleo-redux-witcher3"
+version = "0.17.31492"
+edition = "2021"
+description = "CLEO Redux plugin for The Witcher 3: Wild Hunt"
+license = "MIT"
+homepage = "https://re.cleo.li"
+repository = "https://github.com/x87/CLEO-Redux-Witcher3"
+authors = ["Seemann <mail@sannybuilder.com>"]
+
+[lib]
+name = "witcher3"
+crate-type = ["cdylib"]
+
+[dependencies]
+cleo_redux_sdk = "0.0.15"
+ctor = "0.1.23"
+minhook = "0.7.1"
+null_fn = "0.1.1"
+
+[profile.release]
+opt-level = 'z'
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
