@@ -1,0 +1,117 @@
+name: Release
+
+# The tag must match `version` in Cargo.toml.
+
+on:
+  push:
+    tags:
+      - "v[0-9]*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $declared = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = ($env:GITHUB_REF_NAME -replace '^v', '') -replace '-.*$', ''
+            if ($version -ne $declared) {
+              throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $declared"
+            }
+          } else {
+            $version = $declared
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "packaging $version ($env:GITHUB_REF_NAME)"
+
+      - name: Install Rust
+        # `stable` is a branch upstream, so unlike the semver tags above it does move:
+        # actions.lock records the commit it resolved to, and `gh actions-lock --relock`
+        # advances it. `toolchain` is explicit because the action otherwise takes the
+        # toolchain name from the ref.
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+
+          $dll = 'target/x86_64-pc-windows-msvc/release/witcher3.dll'
+          if (-not (Test-Path $dll)) { throw "build output is missing: $dll" }
+
+          # zip layout == game folder layout, so it can be unpacked into
+          # ...\The Witcher 3\bin\x64_dx12\ as-is
+          $staging = 'dist/witcher3'
+          Remove-Item -Recurse -Force 'dist' -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "$staging/CLEO/CLEO_PLUGINS", "$staging/CLEO/.config" | Out-Null
+
+          Copy-Item $dll "$staging/CLEO/CLEO_PLUGINS/witcher3.cleo"
+          Copy-Item 'data/manifest.json' "$staging/CLEO/.config/"
+          Copy-Item 'data/witcher3.json' "$staging/CLEO/.config/"
+          Copy-Item (Get-ChildItem 'data/*.gps' | Select-Object -First 1) "$staging/CLEO/.config/"
+
+          # .NET's zip writer uses forward slashes; Compress-Archive writes
+          # backslashes, which other tools unpack as literal file names.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = Join-Path (Get-Location) "cleo-redux-witcher3-$version.zip"
+          Remove-Item $zip -ErrorAction SilentlyContinue   # CreateFromDirectory refuses an existing file
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            (Resolve-Path $staging).Path, $zip,
+            [System.IO.Compression.CompressionLevel]::Optimal, $false)
+
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          Expand-Archive -Path $zip -DestinationPath 'dist/verify' -Force
+          Get-ChildItem -Recurse 'dist/verify' -File |
+            ForEach-Object { Write-Host ('  ' + $_.FullName.Substring((Resolve-Path 'dist/verify').Path.Length + 1)) }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: cleo-redux-witcher3-${{ steps.version.outputs.version }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+
+      - name: Create release
+        if: github.ref_type == 'tag'
+        uses: ncipollo/release-action@v1.21.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          name: ${{ steps.version.outputs.version }}
+          tag: ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') }}
+          generateReleaseNotes: true
+          allowUpdates: true
+          artifacts: ${{ steps.package.outputs.zip }}
+          body: |
+            ## Installation
+
+            Unpack `cleo-redux-witcher3-${{ steps.version.outputs.version }}` into `...\The Witcher 3\bin\x64_dx12\` (the folder with `witcher3.exe`).
+
+            ## Requirements
+
+            * [CLEO Redux 1.6+ (x64)](https://github.com/cleolibrary/CLEO-Redux/releases)
+            * Witcher 3: The Wild Hunt v5.0.17.31492

@@ -1,0 +1,29 @@
+name: Verify lockfile
+
+# The workflow dependency lockfile (.github/workflows/actions.lock) pins every
+# action to a commit. This job fails a PR when a `uses:` is not in the lockfile,
+# or when a locked ref no longer resolves to the same commit upstream.
+#
+#   gh actions-lock        # after adding a workflow or changing a `uses:`
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Verify the lockfile
+        uses: github/gh-actions-lock@verify/v0.5.1
