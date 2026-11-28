@@ -1,6 +1,8 @@
 # CLEO Redux for The Witcher 3
 
-This plugin integrates [CLEO Redux](https://re.cleo.li/) with the game Witcher 3: The Wild Hunt, allowing running script mods written in JavaScript and TypeScript:
+[![Discord](https://img.shields.io/discord/911487285990674473?style=for-the-badge)](https://sannybuilder.com/discord)
+
+This plugin integrates [CLEO Redux](https://re.cleo.li/) with the game The Witcher 3: Wild Hunt, allowing running script mods written in JavaScript and TypeScript:
 
 ```ts
 const player = Global.GetWitcherPlayer();
@@ -14,11 +16,8 @@ player.teleport({ x: pos.x, y: pos.y, z: pos.z + 2.0 });
 
 ## Installation
 
-Everything goes into `...\The Witcher 3\bin\x64_dx12\`.
-
-1. Install [CLEO Redux 1.6 or newer](https://github.com/cleolibrary/CLEO-Redux/releases)
-2. Install [Ultimate ASI Loader x64](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases) renamed to `version.dll`. Skip if already installed via the CLEO Redux installer.
-3. Unzip the [plugin archive](https://github.com/x87/CLEO-Redux-Witcher3/releases)
+Everything goes into `...\The Witcher 3\bin\x64_dx12\`. Download an archive from
+[Releases](https://github.com/x87/CLEO-Redux-Witcher3/releases) and unpack it there.
 
 You should have:
 
@@ -28,7 +27,6 @@ You should have:
 * `...\x64_dx12\CLEO\.config\manifest.json`
 * `...\x64_dx12\CLEO\.config\witcher3_5.0.17.31492.gps`
 * `...\x64_dx12\CLEO\.config\witcher3.json`
-
 
 ## Your First Script
 
@@ -52,9 +50,10 @@ while (true) {
 
 For a more elaborated example, see the [Airbreak script](https://gist.github.com/x87/b5c1eec0ba628f917cfc918eed561be2).
 
+### Demo:
 [![Watch on YouTube](https://github.com/user-attachments/assets/cbf83309-97cc-4137-98a1-4a4b82583ec1)](https://www.youtube.com/watch?v=qj5LqEY9mQw)
 
-Consult `CLEO\.config\witcher3.d.ts` for available scripting API (classes, methods, enums). Check the [CLEO Redux documentation](https://re.cleo.li/docs/) for additional tips and tricks.
+Consult `CLEO\.config\witcher3.d.ts` (created automatically on the game run) for available scripting API (classes, methods, enums). Check the [CLEO Redux documentation](https://re.cleo.li/docs/) for additional tips and tricks.
 
 ## Scripting Basics
 

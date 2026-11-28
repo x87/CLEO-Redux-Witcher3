@@ -19,6 +19,8 @@ jobs:
   release:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      CLEO_VERSION: '1.6.0'
 
     steps:
       - name: Checkout
@@ -38,6 +40,7 @@ jobs:
             $version = $declared
           }
           "version=$version" >> $env:GITHUB_OUTPUT
+          "vversion=v$version" >> $env:GITHUB_OUTPUT
           Write-Host "packaging $version ($env:GITHUB_REF_NAME)"
 
       - name: Install Rust
@@ -53,6 +56,35 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      - name: Fetch CLEO Redux and the ASI loader
+        id: runtime
+        shell: pwsh
+        env:
+          # Ultimate ASI Loader 9.7 (x64); dinput8.dll inside, shipped as version.dll
+          ASI_URL: 'https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v9.7.0/Ultimate-ASI-Loader_x64.zip'
+          ASI_SHA256: 'b8869c053e154b233033811a3a5796477671e311fcdb3ff37da71b11c96bc093'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+
+          $cleo = "https://github.com/cleolibrary/CLEO-Redux/releases/download/$env:CLEO_VERSION/cleo_redux_$($env:CLEO_VERSION).x64.zip"
+          try {
+            Invoke-WebRequest -Uri $cleo -OutFile 'dist/cleo-redux.zip'
+            "cleo=true" >> $env:GITHUB_OUTPUT
+            Write-Host "CLEO Redux $env:CLEO_VERSION ($((Get-Item 'dist/cleo-redux.zip').Length) bytes)"
+          } catch {
+            # that release is not published yet: ship the plugin archive only
+            Write-Warning "cannot download $cleo, the all-in-one archive is skipped"
+            "cleo=false" >> $env:GITHUB_OUTPUT
+          }
+
+          Invoke-WebRequest -Uri $env:ASI_URL -OutFile 'dist/asi-loader.zip'
+          $hash = (Get-FileHash 'dist/asi-loader.zip' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:ASI_SHA256) { throw "ASI loader checksum mismatch: $hash" }
+          Expand-Archive 'dist/asi-loader.zip' -DestinationPath 'dist/asi' -Force
+          if (-not (Test-Path 'dist/asi/dinput8.dll')) { throw 'the ASI loader archive has no dinput8.dll' }
+
       - name: Package
         id: package
         shell: pwsh
@@ -66,7 +98,7 @@ jobs:
           # zip layout == game folder layout, so it can be unpacked into
           # ...\The Witcher 3\bin\x64_dx12\ as-is
           $staging = 'dist/witcher3'
-          Remove-Item -Recurse -Force 'dist' -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path "$staging/CLEO/CLEO_PLUGINS", "$staging/CLEO/.config" | Out-Null
 
           Copy-Item $dll "$staging/CLEO/CLEO_PLUGINS/witcher3.cleo"
@@ -77,7 +109,7 @@ jobs:
           # .NET's zip writer uses forward slashes; Compress-Archive writes
           # backslashes, which other tools unpack as literal file names.
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = Join-Path (Get-Location) "cleo-redux-witcher3-$version.zip"
+          $zip = Join-Path (Get-Location) "cleo_redux_witcher3-v$version.zip"
           Remove-Item $zip -ErrorAction SilentlyContinue   # CreateFromDirectory refuses an existing file
           [System.IO.Compression.ZipFile]::CreateFromDirectory(
             (Resolve-Path $staging).Path, $zip,
@@ -88,12 +120,55 @@ jobs:
           Get-ChildItem -Recurse 'dist/verify' -File |
             ForEach-Object { Write-Host ('  ' + $_.FullName.Substring((Resolve-Path 'dist/verify').Path.Length + 1)) }
 
+      - name: Package all-in-one
+        id: all_in_one
+        if: steps.runtime.outputs.cleo == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+
+          $staging = 'dist/all-in-one'
+          Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "$staging/CLEO/.config" | Out-Null
+
+          # CLEO Redux portable x64: CLEO/ (its plugins) plus cleo_redux64.asi
+          Expand-Archive 'dist/cleo-redux.zip' -DestinationPath $staging -Force
+          if (-not (Test-Path "$staging/cleo_redux64.asi")) { throw 'the CLEO Redux archive has no cleo_redux64.asi' }
+
+          # the ASI loader, under the name this game loads
+          Copy-Item 'dist/asi/dinput8.dll' "$staging/version.dll"
+
+          # the plugin and its files
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/witcher3.dll' "$staging/CLEO/CLEO_PLUGINS/witcher3.cleo"
+          Copy-Item 'data/manifest.json' "$staging/CLEO/.config/"
+          Copy-Item 'data/witcher3.json' "$staging/CLEO/.config/"
+          Copy-Item 'data/cleo.ini' "$staging/CLEO/.config/cleo.ini"
+          Copy-Item (Get-ChildItem 'data/*.gps' | Select-Object -First 1) "$staging/CLEO/.config/"
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = Join-Path (Get-Location) "cleo_redux_witcher3-v${version}_FULL.zip"
+          Remove-Item $zip -ErrorAction SilentlyContinue
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            (Resolve-Path $staging).Path, $zip,
+            [System.IO.Compression.CompressionLevel]::Optimal, $false)
+
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          Get-ChildItem -Recurse $staging -File |
+            ForEach-Object { Write-Host ('  ' + $_.FullName.Substring((Resolve-Path $staging).Path.Length + 1)) }
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4.6.2
         with:
-          name: cleo-redux-witcher3-${{ steps.version.outputs.version }}
-          path: ${{ steps.package.outputs.zip }}
+          name: cleo_redux_witcher3-${{ steps.version.outputs.vversion }}
+          path: cleo_redux_witcher3-*.zip
           if-no-files-found: error
+
+      - name: Write release notes
+        if: github.ref_type == 'tag'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: node.exe .github/workflows/release-notes.js
 
       - name: Create release
         if: github.ref_type == 'tag'
@@ -103,15 +178,6 @@ jobs:
           name: ${{ steps.version.outputs.version }}
           tag: ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') }}
-          generateReleaseNotes: true
           allowUpdates: true
-          artifacts: ${{ steps.package.outputs.zip }}
-          body: |
-            ## Installation
-
-            Unpack `cleo-redux-witcher3-${{ steps.version.outputs.version }}` into `...\The Witcher 3\bin\x64_dx12\` (the folder with `witcher3.exe`).
-
-            ## Requirements
-
-            * [CLEO Redux 1.6+ (x64)](https://github.com/cleolibrary/CLEO-Redux/releases)
-            * Witcher 3: The Wild Hunt v5.0.17.31492
+          artifacts: cleo_redux_witcher3-*.zip
+          bodyFile: changes.txt
