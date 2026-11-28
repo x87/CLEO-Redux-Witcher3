@@ -9,17 +9,34 @@ use crate::interfaces::*;
 use crate::sdk;
 use crate::vm;
 
+/// Host name registered in `manifest.json` and in the `.gps` table. CLEO routes
+/// commands to the JIT backend by this name.
+pub const HOST_NAME: &str = "witcher3";
+/// The game build this release is built for. Must match the `host.version` gate
+/// in `data/witcher3_5.0.17.31492.gps`.
+pub const GAME_VERSION: &str = "5.0.17.31492";
+/// Size of `witcher3.exe` for [`GAME_VERSION`], from the same `.gps` host gate.
+pub const GAME_SIZE: u64 = 91_227_088;
+
 /// Offset of the pause flag inside `CR4Game`.
 const GAME_PAUSED: usize = 0x160;
 /// Offset of the engine's simulation counter inside `CR4Game`.
 const GAME_SIMULATION: usize = 0x148;
 
-static LOAD_CALLS: AtomicU32 = AtomicU32::new(0);
-static LAST_LOAD: AtomicU32 = AtomicU32::new(0);
+/// The runtime lifecycle, as one state machine.
+///
+/// * `BOOT` — no runtime yet; wait until the engine actually simulates a session.
+/// * `WAITING` — a runtime was live, the session was torn down (menu/exit to menu); the runtime is frozen until the next session appears.
+/// * `RUNNING` — the runtime is initialized and is ticked every frame.
+/// * `INERT` — `RuntimeInit` was rejected; never retry, never tick.
+const BOOT: u32 = 0;
+const WAITING: u32 = 1;
+const RUNNING: u32 = 2;
+const INERT: u32 = 3;
+
+static STATE: AtomicU32 = AtomicU32::new(BOOT);
 static SESSION_OBJECT: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_OBJECT: AtomicUsize = AtomicUsize::new(0);
-/// Set once `RuntimeInit` has been called at least once.
-static HAS_BEEN_INITIALIZED: AtomicU32 = AtomicU32::new(0);
 /// Accumulated runtime clock (the `current_time` handed to `RuntimeNextTick`).
 static START_TIME: AtomicU32 = AtomicU32::new(0);
 /// Wall clock of the previous tick (game thread only).
@@ -28,14 +45,31 @@ static mut LAST_TICK: Option<Instant> = None;
 static PAUSED: AtomicU32 = AtomicU32::new(0);
 /// Last observed simulation counter (`GAME_SIMULATION`).
 static SIMULATION: AtomicU32 = AtomicU32::new(0);
-/// Set once the simulation counter has been sampled
+/// Whether [`SIMULATION`] has been sampled in the current boot attempt.
 static SIMULATION_SEEN: AtomicU32 = AtomicU32::new(0);
+/// Set by [`start_runtime`] while it is inside `RuntimeInit`. CLEO fires
+/// [`on_runtime_init`] synchronously from that call, so the flag tells "our init
+/// succeeded" (cleared by the callback) from "CLEO refused it" (still set).
+static INIT_REQUESTED: AtomicU32 = AtomicU32::new(0);
 
 /// Resolves every symbol and installs the two detours.
 ///
 /// On failure the plugin stays inactive (the game is left untouched).
 pub unsafe fn setup() -> bool {
+    log_environment();
+
     let mut ok = true;
+    let mut required_ok = 0usize;
+    let mut optional_ok = 0usize;
+    let mut detours_ok = 0usize;
+    /// The symbols `setup` cannot work without: the nine VM entry points plus
+    /// `W3::ScriptSystem`.
+    const REQUIRED_SYMBOLS: usize = 10;
+    /// `W3::CurrentArgument` is optional: without it vector and handle arguments
+    /// fail, but plain scalars still work.
+    const OPTIONAL_SYMBOLS: usize = 1;
+    /// The engine function that is detoured (resolved after the VM symbols).
+    const DETOURS: usize = 1;
 
     macro_rules! w3_symbol {
         ($name:expr, $slot:expr) => {{
@@ -46,6 +80,7 @@ pub unsafe fn setup() -> bool {
             } else {
                 info!("{} at 0x{:x}", $name, addr);
                 $slot = std::mem::transmute(addr);
+                required_ok += 1;
             }
         }};
     }
@@ -61,20 +96,29 @@ pub unsafe fn setup() -> bool {
     w3_symbol!("W3::StringFree", W3_STRING_FREE);
 
     match sdk::get_symbol_address("W3::ScriptSystem") {
-        addr if addr != 0 => vm::SCRIPT_SYSTEM.store(addr, Ordering::Relaxed),
+        addr if addr != 0 => {
+            vm::SCRIPT_SYSTEM.store(addr, Ordering::Relaxed);
+            required_ok += 1;
+        }
         _ => {
             error!("W3::ScriptSystem not found in the locator");
             ok = false;
         }
     }
     match sdk::get_symbol_address("W3::CurrentArgument") {
-        addr if addr != 0 => vm::CURRENT_ARGUMENT.store(addr, Ordering::Relaxed),
+        addr if addr != 0 => {
+            vm::CURRENT_ARGUMENT.store(addr, Ordering::Relaxed);
+            optional_ok += 1;
+        }
         _ => {
             warn!("W3::CurrentArgument not found in the locator, vector and handle arguments stay off");
         }
     }
 
     if !ok {
+        error!(
+            "symbols: {required_ok}/{REQUIRED_SYMBOLS} required, {optional_ok}/{OPTIONAL_SYMBOLS} optional (build {GAME_VERSION}); the plugin is inactive"
+        );
         return false;
     }
 
@@ -90,6 +134,7 @@ pub unsafe fn setup() -> bool {
                     Ok(hook) => {
                         let _ = minhook::MinHook::enable_hook(addr as _);
                         $slot = std::mem::transmute(hook);
+                        detours_ok += 1;
                     }
                     Err(e) => {
                         error!("Failed to hook {} at 0x{:x}: {:?}", $name, addr, e);
@@ -101,22 +146,53 @@ pub unsafe fn setup() -> bool {
     }
 
     w3_detour!(
-        "W3::LoadScripts",
-        load_scripts as *const () as usize,
-        W3_LOAD_SCRIPTS
-    );
-    w3_detour!(
         "W3::ProcessGame",
         process_game as *const () as usize,
         W3_PROCESS_GAME
     );
 
+    info!(
+        "symbols: {required_ok}/{REQUIRED_SYMBOLS} required, {optional_ok}/{OPTIONAL_SYMBOLS} optional, {detours_ok}/{DETOURS} detour targets (build {GAME_VERSION})"
+    );
+
     if ok {
         // register showTextBox binding
         sdk::on_show_text_box(show_text_box);
+        // the single place the runtime state is reset
+        sdk::on_runtime_init(on_runtime_init);
     }
 
     ok
+}
+
+fn log_environment() {
+    let host_dir = sdk::get_directory_path(sdk::Directory::HOST);
+    let config = sdk::get_directory_path(sdk::Directory::CONFIG);
+    let asi = sdk::get_directory_path(sdk::Directory::ASI);
+
+    info!("game folder: {}", host_dir.display());
+    info!(
+        "CLEO config: {} (ASI loaded from {})",
+        config.display(),
+        asi.display()
+    );
+
+    let exe = host_dir.join("witcher3.exe");
+    match std::fs::metadata(&exe) {
+        Ok(meta) if meta.len() == GAME_SIZE => {
+            info!("host build: {} ({} bytes)", GAME_VERSION, GAME_SIZE);
+        }
+        Ok(meta) => {
+            warn!(
+                "host build: witcher3.exe is {} bytes, this release targets {} ({} bytes); \
+                 the .gps host gate decides whether the symbols are usable",
+                meta.len(),
+                GAME_VERSION,
+                GAME_SIZE
+            );
+        }
+        Err(e) => warn!("cannot read {}: {}", exe.display(), e),
+    }
 }
 
 extern "C" fn show_text_box(text: *const c_char) {
@@ -174,45 +250,81 @@ unsafe fn remember_session() {
 }
 
 /// Whether the engine replaced or cleared the script session objects since the
-/// runtime was started. This is the only reliable "session changed" signal.
+/// runtime was started.
 unsafe fn session_changed() -> bool {
     vm::session() != SESSION_OBJECT.load(Ordering::Relaxed)
         || vm::player_object() != PLAYER_OBJECT.load(Ordering::Relaxed)
 }
 
-/// Detour of `W3::LoadScripts` (diagnostics only).
-pub unsafe extern "C" fn load_scripts(a1: usize, a2: usize) -> u8 {
-    let result = W3_LOAD_SCRIPTS(a1, a2);
-
-    let calls = LOAD_CALLS.fetch_add(1, Ordering::Relaxed);
-    let now = now_ms();
-    let last = LAST_LOAD.load(Ordering::Relaxed);
-    if calls < 4 {
-        info!(
-            "the game loaded its scripts (#{}, {} ms since the last load)",
-            calls,
-            now.wrapping_sub(last)
-        );
-    }
-    LAST_LOAD.store(now, Ordering::Relaxed);
-
-    result
-}
-
-/// Detour of `W3::ProcessGame`. Runs once per frame on the game thread and
-/// drives the CLEO runtime through the SDK.
+/// Detour of `W3::ProcessGame`. Runs once per actor per rendered frame on the
+/// game thread and drives the CLEO runtime through the SDK.
 pub unsafe extern "C" fn process_game(object: usize, delta: f32) {
     W3_PROCESS_GAME(object, delta);
     process_frame(delta);
 }
 
-/// Milliseconds since the Unix epoch (used only to throttle script reloads).
-fn now_ms() -> u32 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u32)
-        .unwrap_or(0)
+/// CLEO's runtime-init notification. Fired by `RuntimeInit` below (and by any
+/// other `RuntimeInit` a mod or plugin performs), so this is the one place the
+/// session-dependent state is reset.
+extern "C" fn on_runtime_init() {
+    let requested = INIT_REQUESTED.swap(0, Ordering::Relaxed) != 0;
+
+    unsafe {
+        let was_running = STATE.load(Ordering::Relaxed) == RUNNING;
+
+        if !requested && !was_running {
+            // Not our runtime: do not touch clocks or re-baseline the session
+            // here. `start_runtime` will find out on its own either way -- its
+            // `RuntimeInit` succeeds (callback again, this time `requested`), or
+            // CLEO refuses it (self-host active) and the host goes `INERT`
+            // instead of competing with the other driver.
+            info!(
+                "an external RuntimeInit initialized the runtime (game={:#x}); this plugin is not driving it",
+                vm::session()
+            );
+            return;
+        }
+
+        START_TIME.store(0, Ordering::Relaxed);
+        LAST_TICK = Some(Instant::now());
+        SIMULATION.store(simulation_counter(), Ordering::Relaxed);
+        SIMULATION_SEEN.store(1, Ordering::Relaxed);
+        remember_session();
+        // seed the latch so the next frame does not log a phantom transition
+        PAUSED.store(is_paused() as u32, Ordering::Relaxed);
+        STATE.store(RUNNING, Ordering::Relaxed);
+
+        info!(
+            "runtime initialized (game={:#x} player={:#x})",
+            vm::session(),
+            vm::player_object()
+        );
+    }
+}
+
+/// Starts or restarts the runtime. The reset itself happens in
+/// [`on_runtime_init`]; this function only reports, calls `RuntimeInit` and
+/// announces the session to scripts.
+unsafe fn start_runtime(reason: &str) {
+    info!(
+        "the runtime is starting ({}, game={:#x} player={:#x})",
+        reason,
+        vm::session(),
+        vm::player_object()
+    );
+
+    INIT_REQUESTED.store(1, Ordering::Relaxed);
+    sdk::runtime_init();
+
+    // The callback clears the flag. If it is still set, CLEO refused the init and
+    // the runtime is not running; retrying every frame would only repeat the same
+    // error.
+    if INIT_REQUESTED.swap(0, Ordering::Relaxed) != 0 {
+        STATE.store(INERT, Ordering::Relaxed);
+        error!(
+            "the runtime did not initialize (see the CLEO error above); the host is now inactive"
+        );
+    }
 }
 
 /// Drives the runtime while a game session is being simulated.
@@ -222,26 +334,34 @@ fn now_ms() -> u32 {
 /// itself only starts once the engine's simulation counter moves -- the pause
 /// flag alone is clear during the boot logos and the loading screens too.
 unsafe fn process_frame(delta: f32) {
-    // The engine replaces and frees the script session objects on a save load,
-    // a cutscene, an area transition or a new game. Detect it before the tick so
-    // a script cannot use a stale object.
-    if HAS_BEEN_INITIALIZED.load(Ordering::Relaxed) != 0 && session_changed() {
+    let mut state = STATE.load(Ordering::Relaxed);
+    if state == INERT {
+        return;
+    }
+
+    if state != BOOT && session_changed() {
+        if vm::session() == 0 {
+            // Back to the menu: freeze the runtime, forget the dead session.
+            STATE.store(WAITING, Ordering::Relaxed);
+            remember_session();
+            info!("the game session ended (game={:#x}); the runtime is suspended", vm::session());
+            return;
+        }
+
         info!(
             "the game session changed (game={:#x} player={:#x}), the runtime is restarting",
             vm::session(),
             vm::player_object()
         );
-        sdk::runtime_init();
-        START_TIME.store(0, Ordering::Relaxed);
-        LAST_TICK = Some(Instant::now());
-        remember_session();
+        start_runtime("session changed");
         return;
     }
 
-    let paused = is_paused();
+    state = STATE.load(Ordering::Relaxed);
 
+    let paused = is_paused();
     let was_paused = PAUSED.swap(paused as u32, Ordering::Relaxed) != 0;
-    if paused != was_paused {
+    if state == RUNNING && paused != was_paused {
         if paused {
             info!("the game is paused, the runtime is suspended");
         } else {
@@ -249,7 +369,7 @@ unsafe fn process_frame(delta: f32) {
         }
     }
 
-    if HAS_BEEN_INITIALIZED.load(Ordering::Relaxed) == 0 {
+    if state == BOOT {
         if paused || !is_simulating() {
             return;
         }
@@ -259,11 +379,11 @@ unsafe fn process_frame(delta: f32) {
             vm::player_object(),
             simulation_counter()
         );
-        sdk::runtime_init();
-        HAS_BEEN_INITIALIZED.store(1, Ordering::Relaxed);
-        START_TIME.store(0, Ordering::Relaxed);
-        LAST_TICK = Some(Instant::now());
-        remember_session();
+        start_runtime("first session");
+        return;
+    }
+
+    if state != RUNNING {
         return;
     }
 
@@ -291,5 +411,8 @@ unsafe fn process_frame(delta: f32) {
 
     let current_time = START_TIME.load(Ordering::Relaxed);
     sdk::runtime_next_tick(current_time, time_step);
-    START_TIME.store(current_time.wrapping_add(time_step as u32), Ordering::Relaxed);
+    START_TIME.store(
+        current_time.wrapping_add(time_step as u32),
+        Ordering::Relaxed,
+    );
 }

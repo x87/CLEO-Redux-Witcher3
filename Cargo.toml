@@ -1,12 +1,19 @@
 [package]
 name = "cleo-redux-witcher3"
-version = "0.17.31492"
+version = "0.1.0"
 edition = "2021"
 description = "CLEO Redux plugin for The Witcher 3: Wild Hunt"
 license = "MIT"
 homepage = "https://re.cleo.li"
 repository = "https://github.com/x87/CLEO-Redux-Witcher3"
 authors = ["Seemann <mail@sannybuilder.com>"]
+
+# The game build this release targets. It is *not* the package version: it must
+# match the `host` gate in data/witcher3_5.0.17.31492.gps and the GAME_VERSION
+# constant in src/host.rs.
+[package.metadata.witcher3]
+game_version = "5.0.17.31492"
+game_size = 91227088
 
 [lib]
 name = "witcher3"

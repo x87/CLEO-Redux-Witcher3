@@ -1,16 +1,4 @@
-//! Typed engine function pointers for The Witcher 3.
-//!
-//! Every pointer is resolved by name in [`crate::host::setup`] through
-//! `GetSymbolAddress` (backed by the locator named in `manifest.json`) and is a
-//! null function until then, so a missing symbol fails softly instead of
-//! calling a wild address.
-
 use null_fn::null_fn;
-
-/// Loads the game's mod/DLC scripts. It is
-/// called when the game sets up the script layer for a session.
-#[null_fn]
-pub static mut W3_LOAD_SCRIPTS: extern "C" fn(usize, usize) -> u8 = std::ptr::null();
 
 /// The per-frame script update of a game actor
 ///
@@ -82,21 +70,10 @@ pub static mut W3_CALL_FUNCTION: extern "C" fn(
 /// Builds a REDengine **string value** (`{ ptr, capacity }`, 12 bytes, the
 /// capacity including the terminating NUL) at `value` from a NUL-terminated C
 /// string, allocating the buffer from the engine pool.
-///
-/// `value` must be zero-initialised: the function overwrites it in place and
-/// does not release whatever it pointed at. This is the engine's own conversion
-/// (`String::operator=(const char*)`), the same one opcode `0x07` performs for a
-/// native's string local.
 #[null_fn]
 pub static mut W3_STRING_ASSIGN: extern "C" fn(value: *mut u8, text: *const u8) -> usize =
     std::ptr::null();
 
 /// Releases an engine-pool buffer, as produced by [`W3_STRING_ASSIGN`].
-///
-/// This is the engine's small-block `Free(void*)` (`0xBCC4D0` on 5.0.17): it
-/// reads the owning pool from the block's page header, so it pairs with whatever
-/// allocator `String::operator=` used. Proven by the engine's own
-/// `String::operator=(String&&)` (`0xB86930`), which releases the replaced
-/// buffer through this same function.
 #[null_fn]
 pub static mut W3_STRING_FREE: extern "C" fn(pointer: usize) = std::ptr::null();

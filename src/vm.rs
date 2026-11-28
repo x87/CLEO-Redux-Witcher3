@@ -1,4 +1,5 @@
 //! The REDengine script VM bridge: interned names, member resolution, calls and argument marshalling.
+//! 
 use crate::interfaces::*;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -8,12 +9,10 @@ const GLOBAL_SLOTS: usize = 0x20;
 const GLOBAL_GAME: usize = 0;
 /// Index of `thePlayer` in the built-in globals table.
 const GLOBAL_PLAYER: usize = 1;
-
 /// Address of the engine's script-system global (`W3::ScriptSystem`).
 pub static SCRIPT_SYSTEM: AtomicUsize = AtomicUsize::new(0);
 /// Address of the interpreter's "current argument address" global.
 pub static CURRENT_ARGUMENT: AtomicUsize = AtomicUsize::new(0);
-
 /// The VM instruction that pushes a 4-byte integer literal. Operand: `u32`.
 pub const W3_OP_INT: u8 = 4;
 /// The VM instruction that pushes a 4-byte float literal. Operand: `f32`.

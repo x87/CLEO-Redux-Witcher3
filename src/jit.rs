@@ -1,16 +1,47 @@
 //! The Witcher 3 command backend, registered with `RegisterJitBackend`.
 //! It receives input values from CLEO, executes the command on REDengine VM, and returns the result.
+//!
+//! # The backend contract
+//!
+//! CLEO creates a fresh state with [`create`] for **every command call**, feeds the
+//! arguments through the `input_*` callbacks in declaration order, announces the
+//! declared outputs with `alloc_*`, calls [`execute`], and finally reads the results
+//! back through `get_*` (each output index at most once).
+//!
+//! Two conventions of that contract are not spelled out by the SDK:
+//!
+//! * **The receiver is the first input.** For a non-static command the SBL
+//!   library declares `self` as `input[0]`, and the generated method call passes
+//!   the object as the first JavaScript argument, so CLEO delivers it through
+//!   `input_int` before any declared argument. The backend therefore stores the
+//!   first `input_int` value as the receiver and never lays it out in the argument
+//!   frame. Static commands have no receiver.
+//! * **`index` is an output slot, not a byte offset.** A `Vector` output occupies
+//!   three consecutive float slots; every other output is one slot. The Witcher 3
+//!   library gives every command at most one output, so in practice an index is 0
+//!   (or 0..2 for a vector).
+//!
+//! The result reads are driven by the **declared** output type.
 
 use crate::sdk::{
     register_jit_backend, CleoCommand, CleoJitBackend, CleoParam, CleoParamType, HandlerResult,
     JitState,
 };
 use crate::vm;
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::os::raw::c_char;
+use std::sync::{Mutex, OnceLock};
+
+/// The `CleoJitBackend` layout this plugin implements. CLEO rejects a vtable
+/// whose value differs from the ABI it was built for (1 in CLEO Redux 1.6).
+pub const BACKEND_ABI: u32 = 1;
+/// The lowest SDK version that provides [`CleoJitBackend`], `OnRuntimeInit` and
+/// `TriggerEvent`.
+const MIN_SDK_VERSION: i32 = 8;
 
 static BACKEND: CleoJitBackend = CleoJitBackend {
-    abi_version: 1,
+    abi_version: BACKEND_ABI,
     create,
     destroy,
     input_int,
@@ -18,12 +49,12 @@ static BACKEND: CleoJitBackend = CleoJitBackend {
     input_string,
     input_vector,
     input_global_var,
-    end_of_arguments: noop,
-    before_alloc: noop,
-    alloc_int: noop,
-    alloc_float: noop,
-    alloc_string: noop,
-    alloc_vector: noop_value,
+    end_of_arguments,
+    before_alloc,
+    alloc_int,
+    alloc_float,
+    alloc_string,
+    alloc_vector,
     get_int,
     get_float,
     get_string,
@@ -49,55 +80,127 @@ enum W3ArgKind {
     Vector,
     /// A class instance: a REDengine class **handle**.
     Handle,
+    /// A type the bridge cannot marshal (only variadic `Arguments` lists today).
     Unsupported,
 }
 
-/// The command metadata CLEO hands to [`create`]
+/// How an output is laid out in the result buffer, as declared by the library.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum W3OutKind {
+    Int,
+    Float,
+    Bool,
+    String,
+    Vector { len: usize },
+    Handle,
+    Unsupported,
+}
+
+/// The command metadata CLEO hands to [`create`].
 struct CommandInfo {
     name: String,
     member: String,
     is_static: bool,
     arg_types: Vec<W3ArgKind>,
+    /// The declared outputs (the Witcher 3 library declares at most one).
+    outputs: Vec<W3OutKind>,
+    /// The declared class name of an output handle, for diagnostics only.
+    output_class: Option<String>,
+    /// Why this command can never run, decided at create time.
+    defect: Option<String>,
 }
 
 impl CommandInfo {
     unsafe fn from_cleo(command: &CleoCommand) -> Self {
         let is_static = command.is_static != 0;
         let skip = if is_static { 0 } else { 1 };
+        let name = read_cstr(command.name);
+        let member = read_cstr(command.member);
 
         let inputs: &[CleoParam] = if command.inputs.is_null() || command.input_count == 0 {
             &[]
         } else {
             std::slice::from_raw_parts(command.inputs, command.input_count as usize)
         };
+        let output_params: &[CleoParam] = if command.outputs.is_null() || command.output_count == 0
+        {
+            &[]
+        } else {
+            std::slice::from_raw_parts(command.outputs, command.output_count as usize)
+        };
+
+        let arg_types: Vec<W3ArgKind> = inputs
+            .iter()
+            .skip(skip)
+            .map(|param| match param.r#type {
+                CleoParamType::CLEO_PARAM_INT => W3ArgKind::Int,
+                CleoParamType::CLEO_PARAM_FLOAT => W3ArgKind::Float,
+                CleoParamType::CLEO_PARAM_BOOL => W3ArgKind::Bool,
+                CleoParamType::CLEO_PARAM_STRING => W3ArgKind::String,
+                CleoParamType::CLEO_PARAM_VECTOR => W3ArgKind::Vector,
+                CleoParamType::CLEO_PARAM_HANDLE => W3ArgKind::Handle,
+                CleoParamType::CLEO_PARAM_ANY => W3ArgKind::Int, // name hashes and engine enums
+                _ => W3ArgKind::Unsupported,
+            })
+            .collect();
+
+        let outputs: Vec<W3OutKind> = output_params
+            .iter()
+            .map(|param| match param.r#type {
+                CleoParamType::CLEO_PARAM_INT => W3OutKind::Int,
+                CleoParamType::CLEO_PARAM_FLOAT => W3OutKind::Float,
+                CleoParamType::CLEO_PARAM_BOOL => W3OutKind::Bool,
+                CleoParamType::CLEO_PARAM_STRING => W3OutKind::String,
+                CleoParamType::CLEO_PARAM_VECTOR => W3OutKind::Vector {
+                    len: param.size.max(1) as usize,
+                },
+                CleoParamType::CLEO_PARAM_HANDLE => W3OutKind::Handle,
+                CleoParamType::CLEO_PARAM_ANY => W3OutKind::Int, // enum / name hash
+                _ => W3OutKind::Unsupported,
+            })
+            .collect();
+
+        let output_class = output_params.first().and_then(|param| {
+            if param.class_name.is_null() {
+                None
+            } else {
+                Some(read_cstr(param.class_name))
+            }
+        });
+
+        // Everything that can be decided from the metadata is decided here.
+        let defect = if outputs.len() > 1 {
+            Some(format!(
+                "declares {} outputs; the bridge models a single result and the engine's multi-output layout is not known",
+                outputs.len()
+            ))
+        } else if let Some(kind @ W3OutKind::Unsupported) = outputs.first() {
+            Some(format!("declares an unsupported output type ({kind:?})"))
+        } else if let Some((index, _)) = arg_types
+            .iter()
+            .enumerate()
+            .find(|(_, kind)| **kind == W3ArgKind::Unsupported)
+        {
+            Some(format!(
+                "argument {index} has a type the VM bridge cannot marshal (a variadic list?)"
+            ))
+        } else {
+            None
+        };
 
         Self {
-            name: read_cstr(command.name),
-            member: read_cstr(command.member),
+            name,
+            member,
             is_static,
-            arg_types: inputs
-                .iter()
-                .skip(skip)
-                .map(|param| match param.r#type {
-                    CleoParamType::CLEO_PARAM_INT => W3ArgKind::Int,
-                    CleoParamType::CLEO_PARAM_FLOAT => W3ArgKind::Float,
-                    CleoParamType::CLEO_PARAM_BOOL => W3ArgKind::Bool,
-                    CleoParamType::CLEO_PARAM_STRING => W3ArgKind::String,
-                    CleoParamType::CLEO_PARAM_VECTOR => W3ArgKind::Vector,
-                    CleoParamType::CLEO_PARAM_HANDLE => W3ArgKind::Handle,
-                    _ => W3ArgKind::Unsupported,
-                })
-                .collect(),
+            arg_types,
+            outputs,
+            output_class,
+            defect,
         }
     }
 }
 
 /// The engine-pool string buffers behind the string values of an argument frame.
-///
-/// The callee copies each string value into its own frame, so the caller
-/// releases the buffers once the call has returned. Keeping them in a guard
-/// makes that happen on the failure paths of [`W3Jit::build_args`] too, where
-/// the frame is abandoned before it reaches the VM.
 #[derive(Default)]
 struct PoolStrings(Vec<usize>);
 
@@ -122,14 +225,24 @@ pub struct W3Jit {
     member: String,
     is_static: bool,
     arg_types: Vec<W3ArgKind>,
-    receiver: usize,
+    outputs: Vec<W3OutKind>,
+    output_class: Option<String>,
+    /// Cursor over [`W3Jit::outputs`] for the `alloc_*` callbacks.
+    alloc_index: usize,
+    defect: Option<String>,
+    receiver: Option<usize>,
     args: Vec<W3Arg>,
     result: [u8; Self::RESULT_SIZE],
     ok: bool,
     static_handle: Option<usize>,
+    /// Engine-pool buffers behind string results, released when CLEO destroys
+    /// this per-command state (see [`W3Jit::get_string`]).
+    result_strings: Vec<usize>,
 }
 
 impl W3Jit {
+    /// Wide enough for the widest declared value (a 3-float vector or a
+    /// REDengine string value, both 12 bytes) plus engine slack.
     const RESULT_SIZE: usize = 128;
 
     fn new(info: CommandInfo) -> Self {
@@ -138,11 +251,16 @@ impl W3Jit {
             member: info.member,
             is_static: info.is_static,
             arg_types: info.arg_types,
-            receiver: 0,
+            outputs: info.outputs,
+            output_class: info.output_class,
+            alloc_index: 0,
+            defect: info.defect,
+            receiver: None,
             args: Vec::new(),
             result: [0u8; Self::RESULT_SIZE],
             ok: false,
             static_handle: None,
+            result_strings: Vec::new(),
         }
     }
 
@@ -294,8 +412,8 @@ impl W3Jit {
     }
 
     fn input_int(&mut self, arg: isize) {
-        if !self.is_static && self.receiver == 0 {
-            self.receiver = arg as usize;
+        if !self.is_static && self.receiver.is_none() {
+            self.receiver = Some(arg as usize);
         } else {
             self.args.push(W3Arg::Int(arg));
         }
@@ -317,16 +435,26 @@ impl W3Jit {
         self.result = [0u8; Self::RESULT_SIZE];
         self.ok = false;
 
+        // An unsupported command already said why, once, when it was created.
+        if self.defect.is_some() {
+            return;
+        }
+
         // The two engine globals are the only receiver-less *values*.
         if self.is_static {
-            let object = match self.member.as_str() {
-                "thePlayer" => vm::player_object(),
-                "theGame" => vm::session(),
-                _ => 0,
-            };
-            if object != 0 {
-                self.static_handle = Some(object);
-                self.ok = true;
+            if let Some(resolve) = static_resolver(&self.member) {
+                let object = resolve();
+                if object != 0 {
+                    self.static_handle = Some(object);
+                    self.ok = true;
+                } else {
+                    // Normal before the save has finished loading (the main menu
+                    // has a game object but no player); say it once.
+                    warn_once(
+                        &self.name,
+                        "the engine global is not available yet (no player object before a save loads?)",
+                    );
+                }
                 return;
             }
         }
@@ -340,42 +468,47 @@ impl W3Jit {
                 }
             }
         } else {
-            if self.receiver == 0 {
+            let Some(receiver) = self.receiver else {
                 warn!("JIT: {} was called without a receiver", self.name);
+                return;
+            };
+            if receiver == 0 {
+                warn!("JIT: {} was called on a null receiver", self.name);
                 return;
             }
 
-            let Some(member) = vm::vm_resolve(self.receiver, &self.member) else {
+            let Some(member) = vm::vm_resolve(receiver, &self.member) else {
                 let (first, second) = {
-                    let p = self.receiver as *const u64;
+                    let p = receiver as *const u64;
                     (
                         p.read_unaligned(),
-                        ((self.receiver + 8) as *const u64).read_unaligned(),
+                        ((receiver + 8) as *const u64).read_unaligned(),
                     )
                 };
                 warn!(
                     "JIT: could not resolve {} on 0x{:x} ([0]=0x{:x}, [+8]=0x{:x})",
-                    self.name, self.receiver, first, second
+                    self.name, receiver, first, second
                 );
                 return;
             };
             member
         };
 
+        let receiver = self.receiver.unwrap_or(0);
+
         if vm::vm_is_native(member) {
             let Some(args) = self.build_native_args() else {
                 return;
             };
-            self.ok = vm::vm_call_native(member, self.receiver, &args, &mut self.result);
+            self.ok = vm::vm_call_native(member, receiver, &args, &mut self.result);
             if !self.ok {
                 warn!("JIT: native {} failed", self.name);
             }
             return;
         }
 
-
         if self.args.is_empty() {
-            self.ok = vm::vm_call(member, self.receiver, 0, &mut self.result);
+            self.ok = vm::vm_call(member, receiver, 0, &mut self.result);
             if !self.ok {
                 warn!("JIT: {} failed", self.name);
             }
@@ -396,12 +529,7 @@ impl W3Jit {
             return;
         };
 
-        self.ok = vm::vm_call(
-            member,
-            self.receiver,
-            buffer.as_ptr() as usize,
-            &mut self.result,
-        );
+        self.ok = vm::vm_call(member, receiver, buffer.as_ptr() as usize, &mut self.result);
         // The callee has copied the frame, so the engine-pool buffers behind its
         // string values can be released now.
         drop(strings);
@@ -411,8 +539,21 @@ impl W3Jit {
         }
     }
 
-    /// Reads an integer output. A class handle is a full 64-bit pointer; every
-    /// other scalar is 32 bits. The buffer is zeroed before each call.
+    /// Reads `width` little-endian bytes of the result at `offset`.
+    fn read_uint(&self, offset: usize, width: usize) -> u64 {
+        let Some(bytes) = self.result.get(offset..offset + width) else {
+            return 0;
+        };
+        let mut value = 0u64;
+        for (index, byte) in bytes.iter().enumerate() {
+            value |= (*byte as u64) << (index * 8);
+        }
+        value
+    }
+
+    /// Reads an integer output using the **declared** width: a class handle is a
+    /// full 64-bit pointer, everything else is a 32-bit scalar (a `bool` is one
+    /// byte, but the zeroed buffer makes reading four harmless).
     fn get_int(&self, index: usize) -> isize {
         if let Some(handle) = self.static_handle {
             return handle as isize;
@@ -420,22 +561,11 @@ impl W3Jit {
         if !self.ok {
             return 0;
         }
-        let offset = index * 4;
-        if let Some(bytes) = self.result.get(offset..offset + 8) {
-            let upper = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-            if upper != 0 {
-                return u64::from_le_bytes(bytes.try_into().unwrap()) as isize;
-            }
-        }
-        if offset + 4 > self.result.len() {
-            return 0;
-        }
-        i32::from_le_bytes([
-            self.result[offset],
-            self.result[offset + 1],
-            self.result[offset + 2],
-            self.result[offset + 3],
-        ]) as isize
+        let width = match self.outputs.first() {
+            Some(W3OutKind::Handle) if index == 0 => 8,
+            _ => 4,
+        };
+        self.read_uint(index * 4, width) as isize
     }
 
     /// Reads a class-instance output and resolves it to the object.
@@ -455,8 +585,10 @@ impl W3Jit {
         // address here is an access violation that kills the game.
         if !unsafe { vm::is_readable(address, std::mem::size_of::<usize>()) } {
             warn!(
-                "JIT: {} produced a non-handle output {:#x}",
-                self.name, handle
+                "JIT: {} produced a non-handle output {:#x} (declared {})",
+                self.name,
+                handle,
+                self.output_class.as_deref().unwrap_or("a class")
             );
             return 0;
         }
@@ -467,16 +599,105 @@ impl W3Jit {
         if !self.ok {
             return f32::NAN;
         }
-        let offset = index * 4;
-        if offset + 4 > self.result.len() {
-            return f32::NAN;
+        // Float slots are 4 bytes wide; a vector output occupies three of them
+        // (index 0..2), which is why the slot index is a byte offset here.
+        f32::from_bits(self.read_uint(index * 4, 4) as u32)
+    }
+
+    /// Copies a string output out of the REDengine `String` value the engine
+    /// wrote into the result buffer: `{ char* buffer; u32 capacity; }`.
+    fn get_string(&mut self, index: usize, dest: *mut c_char, max_len: usize) {
+        if dest.is_null() || max_len == 0 {
+            return;
         }
-        f32::from_bits(u32::from_le_bytes([
-            self.result[offset],
-            self.result[offset + 1],
-            self.result[offset + 2],
-            self.result[offset + 3],
-        ]))
+        unsafe { *dest = 0 };
+
+        if !self.ok || index != 0 || self.outputs.first() != Some(&W3OutKind::String) {
+            return;
+        }
+
+        let buffer = self.read_uint(0, 8) as usize;
+        if buffer == 0 || !unsafe { vm::is_readable(buffer, 1) } {
+            return;
+        }
+        if !self.result_strings.contains(&buffer) {
+            self.result_strings.push(buffer);
+        }
+
+        // `capacity` includes the terminating NUL. A value that does not look
+        // like a small capacity (a plain C string pointer, different layout) is
+        // read up to the caller's buffer instead.
+        let capacity = self.read_uint(8, 4) as usize;
+        let limit = if capacity > 1 && capacity <= max_len {
+            capacity - 1
+        } else {
+            max_len - 1
+        };
+
+        let mut written = 0usize;
+        while written < limit {
+            let address = buffer + written;
+            if !unsafe { vm::is_readable(address, 1) } {
+                break;
+            }
+            let byte = unsafe { *(address as *const u8) };
+            if byte == 0 {
+                break;
+            }
+            unsafe { *dest.add(written) = byte as c_char };
+            written += 1;
+        }
+        unsafe { *dest.add(written) = 0 };
+    }
+}
+
+impl Drop for W3Jit {
+    fn drop(&mut self) {
+        // CLEO destroys the state after reading the results, so this is the
+        // once-per-command release point for returned string buffers.
+        for pointer in self.result_strings.drain(..) {
+            unsafe { vm::string_free(pointer) };
+        }
+    }
+}
+
+// --- static engine values ----------------------------------------------------
+type StaticResolver = unsafe fn() -> usize;
+
+unsafe fn resolve_the_player() -> usize {
+    vm::player_object()
+}
+
+unsafe fn resolve_the_game() -> usize {
+    vm::session()
+}
+
+/// Script globals the plugin resolves itself instead of through the VM. They are
+/// object *values*, not members, so they have no declaration to call.
+const STATIC_VALUES: &[(&str, StaticResolver)] = &[
+    ("thePlayer", resolve_the_player),
+    ("theGame", resolve_the_game),
+];
+
+fn static_resolver(member: &str) -> Option<StaticResolver> {
+    STATIC_VALUES
+        .iter()
+        .find(|(name, _)| *name == member)
+        .map(|(_, resolve)| *resolve)
+}
+
+/// Warns once per command name. CLEO calls `create` on every invocation, so the
+/// state cannot remember anything across calls; the set is what keeps a broken
+/// command from filling the log.
+fn warn_once(command: &str, message: &str) {
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let inserted = match warned.lock() {
+        Ok(mut set) => set.insert(command.to_string()),
+        Err(poisoned) => poisoned.into_inner().insert(command.to_string()),
+    };
+    if inserted {
+        warn!("JIT: {}: {}", command, message);
     }
 }
 
@@ -491,6 +712,9 @@ extern "C" fn create(command: *const CleoCommand) -> JitState {
         return std::ptr::null_mut();
     }
     let info = unsafe { CommandInfo::from_cleo(&*command) };
+    if let Some(defect) = &info.defect {
+        warn_once(&info.name, defect);
+    }
     Box::into_raw(Box::new(W3Jit::new(info))) as JitState
 }
 
@@ -520,12 +744,77 @@ extern "C" fn input_vector(state: JitState, x: f32, y: f32, z: f32) {
     unsafe { jit_mut(state).input_vector(x, y, z) };
 }
 
+/// A `$global` variable reference. Witcher 3 has no CLEO global variables,
+/// so this should never fire
 extern "C" fn input_global_var(state: JitState, index: u64) {
+    warn_once(
+        "global variable",
+        "global variables ($vars) are not part of the Witcher 3 host; the index is passed as an integer",
+    );
     unsafe { jit_mut(state).input_int(index as isize) };
 }
 
-extern "C" fn noop(_state: JitState) {}
-extern "C" fn noop_value(_state: JitState, _value: u64) {}
+/// Variadic command terminator. The Witcher 3 library declares no variadic
+/// command, so this should never fire; it warns instead of pretending to work.
+extern "C" fn end_of_arguments(_state: JitState) {
+    warn_once(
+        "variadic call",
+        "the host library has no variadic commands, but CLEO announced a variadic call",
+    );
+}
+
+extern "C" fn before_alloc(state: JitState) {
+    if !state.is_null() {
+        unsafe { jit_mut(state) }.alloc_index = 0;
+    }
+}
+
+/// Output allocation callbacks.
+extern "C" fn alloc_int(state: JitState) {
+    check_alloc(state, W3OutKind::Int);
+}
+
+extern "C" fn alloc_float(state: JitState) {
+    check_alloc(state, W3OutKind::Float);
+}
+
+extern "C" fn alloc_string(state: JitState) {
+    check_alloc(state, W3OutKind::String);
+}
+
+extern "C" fn alloc_vector(state: JitState, size: u64) {
+    check_alloc(state, W3OutKind::Vector { len: size as usize });
+}
+
+fn check_alloc(state: JitState, actual: W3OutKind) {
+    if state.is_null() {
+        return;
+    }
+    let jit = unsafe { jit_mut(state) };
+    // CLEO allocates a result slot per declared output: `Float` and the vector
+    // components get their own callbacks, every other scalar (including a class
+    // handle and a bool) is announced as `alloc_int`.
+    let index = jit.alloc_index;
+    jit.alloc_index = jit.alloc_index.saturating_add(1);
+    let declared = jit.outputs.get(index).copied();
+    let matches = match declared {
+        Some(W3OutKind::Float) => matches!(actual, W3OutKind::Float),
+        Some(W3OutKind::String) => matches!(actual, W3OutKind::String),
+        Some(W3OutKind::Vector { len: length }) => {
+            matches!(actual, W3OutKind::Vector { len } if len == length)
+        }
+        Some(_) => matches!(actual, W3OutKind::Int),
+        None => false,
+    };
+    if !matches {
+        warn_once(
+            &jit.name,
+            &format!(
+                "CLEO announced output slot {index} as {actual:?}, the declaration says {declared:?}"
+            ),
+        );
+    }
+}
 
 extern "C" fn get_int(state: JitState, index: u64) -> i64 {
     unsafe { jit_mut(state).get_int(index as usize) as i64 }
@@ -536,13 +825,7 @@ extern "C" fn get_float(state: JitState, index: u64) -> f32 {
 }
 
 extern "C" fn get_string(state: JitState, index: u64, dest: *mut c_char, max_len: u64) {
-    if dest.is_null() || max_len == 0 {
-        return;
-    }
-    // The result buffer does not carry strings yet; always report empty.
-    let _ = state;
-    let _ = index;
-    unsafe { *dest = 0 };
+    unsafe { jit_mut(state).get_string(index as usize, dest, max_len as usize) }
 }
 
 extern "C" fn get_handle(state: JitState, index: u64) -> i64 {
@@ -560,12 +843,45 @@ extern "C" fn execute(state: JitState, _command_name: *const c_char) -> HandlerR
 }
 
 /// Registers the backend under the host name core knows us by.
-pub fn register_backend() {
-    info!("registering the JIT backend...");
+///
+/// Returns `false` when the running CLEO cannot drive a plugin JIT backend.
+pub fn register_backend() -> bool {
+    let sdk_version = crate::sdk::get_sdk_version();
+    let cleo_version = crate::sdk::get_cleo_version();
     let host = crate::sdk::get_host_name();
-    info!("host name is \"{}\"", host);
+
+    info!(
+        "CLEO Redux {} (SDK v{}), host \"{}\"",
+        if cleo_version.is_empty() {
+            "unknown build"
+        } else {
+            cleo_version.as_str()
+        },
+        sdk_version,
+        host
+    );
+    info!(
+        "JIT backend ABI v{} (needs SDK v{MIN_SDK_VERSION} or newer)",
+        BACKEND_ABI
+    );
+
+    if sdk_version < MIN_SDK_VERSION {
+        error!(
+            "the command backend stays disabled: SDK v{MIN_SDK_VERSION} or newer is required, this CLEO Redux reports v{sdk_version}"
+        );
+        return false;
+    }
+    if host != crate::host::HOST_NAME {
+        error!(
+            "the command backend stays disabled: the CLEO host is \"{host}\", expected \"{}\" (manifest.json \"host\")",
+            crate::host::HOST_NAME
+        );
+        return false;
+    }
+
     register_jit_backend(&host, &BACKEND);
-    info!("registered the JIT backend for host \"{}\"", host);
+    info!("registered the JIT backend for host \"{host}\"");
+    true
 }
 
 unsafe fn read_cstr(ptr: *const c_char) -> String {

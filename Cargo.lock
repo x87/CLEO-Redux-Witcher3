@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "cleo-redux-witcher3"
-version = "0.17.31492"
+version = "0.1.0"
 dependencies = [
  "cleo_redux_sdk",
  "ctor",
